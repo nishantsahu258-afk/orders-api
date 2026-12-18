@@ -1,6 +1,14 @@
 from accounts.models import User
-from common.testing import AuthenticatedAPITestCase, make_customer, make_organisation, make_user
+from common.testing import (
+    AuthenticatedAPITestCase,
+    make_customer,
+    make_order,
+    make_organisation,
+    make_user,
+)
 from customers.models import Customer
+from orders.models import Order
+from orders.tests.base import OrderAPITestCase
 
 CUSTOMERS_URL = "/api/customers/"
 
@@ -269,3 +277,46 @@ class CustomerIsolationTests(CustomerAPITestCase):
 
         self.assertEqual(response.status_code, 404)
         self.assertTrue(Customer.objects.filter(pk=self.customer_b.pk).exists())
+
+
+class CustomerListingTests(CustomerAPITestCase):
+    def test_customer_list_is_paginated(self):
+        self.authenticate(self.admin_a)
+        make_customer(self.org_a, name="Neha Verma", email="neha@example.test")
+
+        first_page = self.client.get(f"{CUSTOMERS_URL}?page_size=2")
+        second_page = self.client.get(f"{CUSTOMERS_URL}?page_size=2&page=2")
+
+        self.assertEqual(first_page.data["count"], 3)
+        self.assertEqual(len(first_page.data["results"]), 2)
+        self.assertIsNotNone(first_page.data["next"])
+        self.assertEqual(len(second_page.data["results"]), 1)
+        self.assertIsNone(second_page.data["next"])
+
+
+class CustomerDeletionWithOrdersTests(OrderAPITestCase):
+    def test_deleting_a_customer_with_orders_is_rejected(self):
+        self.authenticate(self.admin_a)
+        order = make_order(self.org_a, self.customer_a)
+
+        response = self.client.delete(f"{CUSTOMERS_URL}{self.customer_a.pk}/")
+
+        self.assertEqual(response.status_code, 409)
+        self.assertEqual(
+            response.data,
+            {
+                "detail": "This customer has orders and cannot be deleted.",
+                "code": "customer_has_orders",
+            },
+        )
+        self.assertTrue(Customer.objects.filter(pk=self.customer_a.pk).exists())
+        self.assertTrue(Order.objects.filter(pk=order.pk).exists())
+
+    def test_customer_without_orders_can_still_be_deleted(self):
+        self.authenticate(self.admin_a)
+        make_order(self.org_a, self.customer_a)
+
+        response = self.client.delete(f"{CUSTOMERS_URL}{self.customer_a2.pk}/")
+
+        self.assertEqual(response.status_code, 204)
+        self.assertFalse(Customer.objects.filter(pk=self.customer_a2.pk).exists())
