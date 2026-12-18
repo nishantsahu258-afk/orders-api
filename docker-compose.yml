@@ -1,0 +1,53 @@
+# Local development stack: PostgreSQL 16 + the Orders API (gunicorn).
+# All defaults below are development-only values; override them with a .env file.
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-orders_api}
+      POSTGRES_USER: ${POSTGRES_USER:-orders_api}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orders_api_dev_password}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+      start_period: 5s
+
+  api:
+    build: .
+    environment:
+      DJANGO_SECRET_KEY: ${DJANGO_SECRET_KEY:-dev-only-insecure-secret-key-change-me-0123456789}
+      DJANGO_DEBUG: ${DJANGO_DEBUG:-false}
+      DJANGO_ALLOWED_HOSTS: ${DJANGO_ALLOWED_HOSTS:-localhost,127.0.0.1}
+      DB_ENGINE: postgres
+      POSTGRES_DB: ${POSTGRES_DB:-orders_api}
+      POSTGRES_USER: ${POSTGRES_USER:-orders_api}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orders_api_dev_password}
+      DB_HOST: db
+      DB_PORT: 5432
+      SEED_DEMO_DATA: ${SEED_DEMO_DATA:-true}
+      DEMO_ADMIN_PASSWORD: ${DEMO_ADMIN_PASSWORD:-Admin@12345}
+      DEMO_VIEWER_PASSWORD: ${DEMO_VIEWER_PASSWORD:-Viewer@12345}
+    ports:
+      - "${API_PORT:-8000}:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=3)",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 10s
+
+volumes:
+  postgres_data:

@@ -1,0 +1,238 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Lint, migrations check and tests (PostgreSQL 16)
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_DB: orders_api
+          POSTGRES_USER: orders_api
+          POSTGRES_PASSWORD: orders_api_ci_password
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U orders_api -d orders_api"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    env:
+      DJANGO_SECRET_KEY: ci-only-secret-key-not-used-in-production-0123456789
+      DJANGO_DEBUG: "false"
+      DJANGO_ALLOWED_HOSTS: localhost,127.0.0.1
+      DB_ENGINE: postgres
+      POSTGRES_DB: orders_api
+      POSTGRES_USER: orders_api
+      POSTGRES_PASSWORD: orders_api_ci_password
+      DB_HOST: 127.0.0.1
+      DB_PORT: "5432"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements-dev.txt
+
+      - name: Lint with ruff
+        run: ruff check .
+
+      - name: Check for missing migrations
+        run: python manage.py makemigrations --check --dry-run
+
+      - name: Run Django system checks
+        run: python manage.py check
+
+      - name: Run test suite against PostgreSQL
+        run: python manage.py test --verbosity 2
+
+  docker-smoke:
+    name: Docker Compose build and API smoke test
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Build and start the stack
+        run: docker compose up -d --build --wait
+
+      - name: Smoke test the running API
+        run: |
+          python3 - <<'PY'
+          import json
+          import urllib.error
+          import urllib.request
+
+          BASE = "http://127.0.0.1:8000"
+
+
+          def call(method, path, payload=None, token=None):
+              data = None if payload is None else json.dumps(payload).encode()
+              headers = {"Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              request = urllib.request.Request(
+                  BASE + path, data=data, headers=headers, method=method
+              )
+              try:
+                  with urllib.request.urlopen(request, timeout=10) as response:
+                      body = response.read().decode()
+                      return response.status, json.loads(body) if body else None
+              except urllib.error.HTTPError as error:
+                  body = error.read().decode()
+                  return error.code, json.loads(body) if body else None
+
+
+          def login(email, password):
+              status, body = call(
+                  "POST", "/api/auth/login/", {"email": email, "password": password}
+              )
+              assert status == 200, (status, body)
+              return body["access"]
+
+
+          # 1. Health endpoint reports a reachable database.
+          status, body = call("GET", "/api/health/")
+          assert status == 200 and body == {"status": "ok", "database": "ok"}, (status, body)
+          print("health OK")
+
+          # 2. Seed command is idempotent: running it again creates no new orders.
+          # (Checked below through the API after re-running it via compose exec.)
+
+          # 3. Admin can log in and see only the five seeded Acme orders.
+          acme_admin = login("admin@acme.test", "Admin@12345")
+          status, body = call("GET", "/api/orders/", token=acme_admin)
+          assert status == 200 and body["count"] == 5, (status, body)
+          print("acme admin sees 5 seeded orders")
+
+          # 4. Order totals are computed by the server; client input is ignored.
+          status, customers = call("GET", "/api/customers/", token=acme_admin)
+          assert status == 200 and customers["count"] == 3, (status, customers)
+          customer_id = customers["results"][0]["id"]
+          status, created = call(
+              "POST",
+              "/api/orders/",
+              {
+                  "customer": customer_id,
+                  "items": [
+                      {"product_name": "Smoke Widget", "quantity": 3, "unit_price": "19.99"},
+                      {"product_name": "Smoke Cable", "quantity": 2, "unit_price": "4.50"},
+                  ],
+                  "total_amount": "0.01",
+                  "status": "delivered",
+              },
+              token=acme_admin,
+          )
+          assert status == 201, (status, created)
+          assert created["status"] == "pending", created
+          assert created["total_amount"] == "68.97", created
+          order_id = created["id"]
+          print("order created with computed total", created["total_amount"])
+
+          # 5. Workflow: confirm, then editing is locked and invalid transitions conflict.
+          status, confirmed = call(
+              "POST", f"/api/orders/{order_id}/transition/", {"status": "confirmed"}, acme_admin
+          )
+          assert status == 200 and confirmed["status"] == "confirmed", (status, confirmed)
+          status, body = call(
+              "POST", f"/api/orders/{order_id}/transition/", {"status": "confirmed"}, acme_admin
+          )
+          assert status == 409 and body["code"] == "invalid_transition", (status, body)
+          status, body = call(
+              "PATCH", f"/api/orders/{order_id}/", {"customer": customer_id}, acme_admin
+          )
+          assert status == 409 and body["code"] == "order_locked", (status, body)
+          print("workflow and edit lock OK")
+
+          # 6. Viewers are read-only.
+          acme_viewer = login("viewer@acme.test", "Viewer@12345")
+          status, body = call("GET", "/api/orders/", token=acme_viewer)
+          assert status == 200 and body["count"] == 6, (status, body)
+          status, body = call(
+              "POST",
+              "/api/orders/",
+              {
+                  "customer": customer_id,
+                  "items": [{"product_name": "X", "quantity": 1, "unit_price": "1.00"}],
+              },
+              token=acme_viewer,
+          )
+          assert status == 403, (status, body)
+          status, body = call(
+              "POST", f"/api/orders/{order_id}/transition/", {"status": "shipped"}, acme_viewer
+          )
+          assert status == 403, (status, body)
+          print("viewer read-only OK")
+
+          # 7. Organisation isolation: order 6 belongs to Globex (the first seeded
+          # Globex order); Acme must get a 404 identical to a missing order.
+          status, body = call("GET", "/api/orders/6/", token=acme_admin)
+          assert status == 404, (status, body)
+          status_missing, body_missing = call("GET", "/api/orders/999999/", token=acme_admin)
+          assert status_missing == 404 and body == body_missing, (body, body_missing)
+          status, body = call("GET", "/api/orders/1/", token=acme_admin)
+          assert status == 200 and body["customer"]["name"] == "Riya Sharma", (status, body)
+
+          globex_viewer = login("viewer@globex.test", "Viewer@12345")
+          status, body = call("GET", "/api/orders/", token=globex_viewer)
+          assert status == 200 and body["count"] == 5, (status, body)
+          status, body = call("GET", "/api/orders/1/", token=globex_viewer)
+          assert status == 404, (status, body)
+          print("cross-organisation isolation OK")
+
+          # 8. Customer deletion is blocked while orders exist.
+          status, body = call("DELETE", f"/api/customers/{customer_id}/", token=acme_admin)
+          assert status == 409 and body["code"] == "customer_has_orders", (status, body)
+          print("customer-with-orders protection OK")
+
+          # 9. Logout blacklists the refresh token.
+          status, tokens = call(
+              "POST", "/api/auth/login/", {"email": "admin@acme.test", "password": "Admin@12345"}
+          )
+          assert status == 200, (status, tokens)
+          status, body = call(
+              "POST", "/api/auth/logout/", {"refresh": tokens["refresh"]}, tokens["access"]
+          )
+          assert status == 205, (status, body)
+          status, body = call("POST", "/api/auth/refresh/", {"refresh": tokens["refresh"]})
+          assert status == 401, (status, body)
+          print("logout blacklist OK")
+
+          print("ALL SMOKE CHECKS PASSED")
+          PY
+
+      - name: Re-run seed command to verify idempotency in the container
+        run: |
+          docker compose exec -T api python manage.py seed_demo | tee /tmp/seed.log
+          grep -q "0 orders created" /tmp/seed.log
+          docker compose exec -T api python manage.py seed_demo | tee /tmp/seed-second.log
+          grep -q "0 orders created" /tmp/seed-second.log
+
+      - name: Show container logs on failure
+        if: failure()
+        run: docker compose logs --no-color
+
+      - name: Tear down the stack
+        if: always()
+        run: docker compose down -v
